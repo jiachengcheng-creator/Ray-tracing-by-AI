@@ -18,4 +18,8 @@ imgui.ini
 # OS
 Thumbs.db
 Desktop.ini
-.DS_Store*.recovered
+.DS_Store
+
+# Temp backups / recovered files
+*.bak
+*.recovered
