@@ -1,0 +1,969 @@
+#version 460
+// rt_render.comp - Port of guangying3_taichi.py `render`/`trace_root` kernel.
+// Parity with the Python/Taichi & original WGSL implementations.
+//
+// Built TWICE from this single source:
+//   1. plain                -> software analytic intersection (ITERATIVE path)
+//   2. with -DHW_RT=1       -> hardware ray tracing via VK_KHR_ray_query
+//                              (GL_EXT_ray_query + an acceleration structure
+//                              stored in binding 2).  The shading / material
+//                              code below is IDENTICAL for both; only the
+//                              three intersection entry points swap.  This
+//                              keeps the hardware path pixel-identical.
+//
+// Uniform params layout (std140 float array, matches Python uni[104]):
+//   0-2 camPos, 4-6 camForward, 8-10 camRight, 12-14 camUp
+//   16 tanHalfFov, 17 aspect
+//   20-22 lightPos, 23 lightIntensity
+//   24-26 lightColor (0..255)
+//   28-30 g1, 32-34 g2, 36-38 g3, 40-42 g4
+//   44 groundReflectivity
+//   48 objType
+//   52 sphereR, 53 cubeSize, 54 cylR, 55 cylH
+//   56-58 mainColor (0..255)
+//   60 diffuse, 61 specular, 62 roughness, 63 reflectivity
+//   64 transparency, 65 ior, 66 metalness, 67 emission
+//   68-70 emissionColor
+//   72 fresnel, 73 hasReflColor, 75 hasAbsorption
+//   76 causticsGlobal, 77 causticsMaterial
+//   80-82 specularColor, 84-86 reflectionColor
+//   92-94 absorption
+//   95 unused
+//   96 depth, 97 samples, 98 algorithm, 99 exposure
+//   100 W, 101 H, 102 seed, 103 rowPixels
+
+#ifdef HW_RT
+#extension GL_EXT_ray_query : require
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba8) uniform image2D rtImage;
+
+layout(set = 0, binding = 1, std140) uniform Params {
+    float u[104];
+};
+
+#ifdef HW_RT
+layout(set = 0, binding = 2) uniform accelerationStructureEXT tlas;
+
+// Vertex data produced by the host to match the analytic primitives:
+// dat[2*i+0].xyz = position, dat[2*i+1].xyz = shading normal.
+layout(set = 0, binding = 3, std430) readonly buffer VertData {
+    vec4 dat[];
+};
+#endif
+
+#define MAXSTACK 16
+
+struct Hit {
+    bool valid;
+    float t;
+    vec3 point;
+    vec3 normal;
+    bool isPlane;
+    bool isMain;
+};
+
+Hit no_hit() {
+    Hit h;
+    h.valid = false;
+    h.t = 0.0;
+    h.point = vec3(0.0);
+    h.normal = vec3(0.0);
+    h.isPlane = false;
+    h.isMain = false;
+    return h;
+}
+
+// --- RNG (matches next_rand in Python) ---
+uint next_rand(uint seed, out float val) {
+    uint ns = seed * 1664525u + 1013904223u;
+    val = float(ns & 0xFFFFFFu) / 16777215.0;
+    return ns;
+}
+
+vec3 random_in_unit_sphere(uint seed, out uint next_seed) {
+    uint cur = seed;
+    vec3 p = vec3(0.0);
+    for (int i = 0; i < 100; i++) {
+        float r0, r1, r2;
+        cur = next_rand(cur, r0);
+        cur = next_rand(cur, r1);
+        cur = next_rand(cur, r2);
+        p = vec3(r0 * 2.0 - 1.0, r1 * 2.0 - 1.0, r2 * 2.0 - 1.0);
+        if (dot(p, p) < 1.0) break;
+    }
+    next_seed = cur;
+    return p;
+}
+
+// --- Intersection primitives ---
+Hit intersect_sphere(vec3 ro, vec3 rd, vec3 center, float radius) {
+    Hit res = no_hit();
+    vec3 oc = ro - center;
+    float a = dot(rd, rd);
+    float b = 2.0 * dot(oc, rd);
+    float c = dot(oc, oc) - radius * radius;
+    float disc = b * b - 4.0 * a * c;
+    if (disc >= 0.0) {
+        float t = (-b - sqrt(disc)) / (2.0 * a);
+        if (t >= 0.001) {
+            vec3 point = ro + rd * t;
+            vec3 normal = (point - center) / radius;
+            res.valid = true; res.t = t; res.point = point; res.normal = normal;
+            res.isPlane = false; res.isMain = true;
+        }
+    }
+    return res;
+}
+
+Hit intersect_cube(vec3 ro, vec3 rd, vec3 center, float size) {
+    Hit res = no_hit();
+    float half_size = size / 2.0;
+    vec3 mn = center - vec3(half_size);
+    vec3 mx = center + vec3(half_size);
+
+    float tmin = (mn.x - ro.x) / rd.x;
+    float tmax = (mx.x - ro.x) / rd.x;
+    if (tmin > tmax) { float tmp = tmin; tmin = tmax; tmax = tmp; }
+
+    float tymin = (mn.y - ro.y) / rd.y;
+    float tymax = (mx.y - ro.y) / rd.y;
+    if (tymin > tymax) { float tmp = tymin; tymin = tymax; tymax = tmp; }
+
+    if ((tmin <= tymax) && (tymin <= tmax)) {
+        if (tymin > tmin) tmin = tymin;
+        if (tymax < tmax) tmax = tymax;
+
+        float tzmin = (mn.z - ro.z) / rd.z;
+        float tzmax = (mx.z - ro.z) / rd.z;
+        if (tzmin > tzmax) { float tmp = tzmin; tzmin = tzmax; tzmax = tmp; }
+
+        if ((tmin <= tzmax) && (tzmin <= tmax)) {
+            if (tzmin > tmin) tmin = tzmin;
+            if (tzmax < tmax) tmax = tzmax;
+
+            if (tmin >= 0.001) {
+                vec3 point = ro + rd * tmin;
+                vec3 normal = vec3(0.0);
+                const float epsilon = 0.0001;
+                if (abs(point.x - mn.x) < epsilon) normal = vec3(-1.0, 0.0, 0.0);
+                else if (abs(point.x - mx.x) < epsilon) normal = vec3(1.0, 0.0, 0.0);
+                else if (abs(point.y - mn.y) < epsilon) normal = vec3(0.0, -1.0, 0.0);
+                else if (abs(point.y - mx.y) < epsilon) normal = vec3(0.0, 1.0, 0.0);
+                else if (abs(point.z - mn.z) < epsilon) normal = vec3(0.0, 0.0, -1.0);
+                else if (abs(point.z - mx.z) < epsilon) normal = vec3(0.0, 0.0, 1.0);
+                res.valid = true; res.t = tmin; res.point = point;
+                res.normal = normalize(normal); res.isPlane = false; res.isMain = true;
+            }
+        }
+    }
+    return res;
+}
+
+Hit intersect_cylinder(vec3 ro, vec3 rd, vec3 center, float radius, float height) {
+    Hit res = no_hit();
+    vec3 oc = ro - center;
+    float a = rd.x * rd.x + rd.z * rd.z;
+    float b = 2.0 * (oc.x * rd.x + oc.z * rd.z);
+    float c = oc.x * oc.x + oc.z * oc.z - radius * radius;
+    float disc = b * b - 4.0 * a * c;
+    if (disc >= 0.0) {
+        float t = (-b - sqrt(disc)) / (2.0 * a);
+        if (t >= 0.001) {
+            vec3 point = ro + rd * t;
+            if (point.y >= center.y - height / 2.0 && point.y <= center.y + height / 2.0) {
+                vec3 normal = normalize(vec3(point.x - center.x, 0.0, point.z - center.z));
+                res.valid = true; res.t = t; res.point = point; res.normal = normal;
+                res.isPlane = false; res.isMain = true;
+            }
+        }
+    }
+    return res;
+}
+
+Hit intersect_disk(vec3 ro, vec3 rd, vec3 center, vec3 normal, float radius) {
+    Hit res = no_hit();
+    float denom = dot(normal, rd);
+    if (abs(denom) >= 0.001) {
+        float t = (dot(center, normal) - dot(ro, normal)) / denom;
+        if (t >= 0.001) {
+            vec3 point = ro + rd * t;
+            if (length(point - center) <= radius) {
+                res.valid = true; res.t = t; res.point = point; res.normal = normal;
+                res.isPlane = false; res.isMain = true;
+            }
+        }
+    }
+    return res;
+}
+
+Hit intersect_triangle(vec3 ro, vec3 rd, vec3 v0, vec3 v1, vec3 v2) {
+    Hit res = no_hit();
+    vec3 v0v1 = v1 - v0;
+    vec3 v0v2 = v2 - v0;
+    vec3 pvec = cross(rd, v0v2);
+    float det = dot(v0v1, pvec);
+    if (abs(det) >= 0.001) {
+        float inv_det = 1.0 / det;
+        vec3 tvec = ro - v0;
+        float uu = dot(tvec, pvec) * inv_det;
+        if (uu >= 0.0 && uu <= 1.0) {
+            vec3 qvec = cross(tvec, v0v1);
+            float v = dot(rd, qvec) * inv_det;
+            if (v >= 0.0 && uu + v <= 1.0) {
+                float t = dot(v0v2, qvec) * inv_det;
+                if (t >= 0.001) {
+                    vec3 point = ro + rd * t;
+                    vec3 normal = normalize(cross(v0v1, v0v2));
+                    if (dot(normal, rd) > 0.0) normal = -normal;
+                    res.valid = true; res.t = t; res.point = point; res.normal = normal;
+                    res.isPlane = false; res.isMain = true;
+                }
+            }
+        }
+    }
+    return res;
+}
+
+Hit intersect_diamond(vec3 ro, vec3 rd, vec3 center) {
+    const float half_size = 1.0;
+    vec3 top = center + vec3(0.0, half_size, 0.0);
+    vec3 bot = center + vec3(0.0, -half_size, 0.0);
+    vec3 e1 = center + vec3(half_size, 0.0, 0.0);
+    vec3 e2 = center + vec3(0.0, 0.0, half_size);
+    vec3 e3 = center + vec3(-half_size, 0.0, 0.0);
+    vec3 e4 = center + vec3(0.0, 0.0, -half_size);
+
+    Hit best = no_hit();
+    Hit h = intersect_triangle(ro, rd, bot, e1, e2);
+    if (h.valid && ((!best.valid) || h.t < best.t)) best = h;
+    h = intersect_triangle(ro, rd, bot, e2, e3);
+    if (h.valid && ((!best.valid) || h.t < best.t)) best = h;
+    h = intersect_triangle(ro, rd, bot, e3, e4);
+    if (h.valid && ((!best.valid) || h.t < best.t)) best = h;
+    h = intersect_triangle(ro, rd, bot, e4, e1);
+    if (h.valid && ((!best.valid) || h.t < best.t)) best = h;
+    h = intersect_triangle(ro, rd, top, e1, e2);
+    if (h.valid && ((!best.valid) || h.t < best.t)) best = h;
+    h = intersect_triangle(ro, rd, top, e2, e3);
+    if (h.valid && ((!best.valid) || h.t < best.t)) best = h;
+    h = intersect_triangle(ro, rd, top, e3, e4);
+    if (h.valid && ((!best.valid) || h.t < best.t)) best = h;
+    h = intersect_triangle(ro, rd, top, e4, e1);
+    if (h.valid && ((!best.valid) || h.t < best.t)) best = h;
+    return best;
+}
+
+// The analytic intersection routines above hand-interrogate sphere / cube /
+// cylinder / diamond / ground.  The hardware build compiles the ray-query
+// versions in the next section INSTEAD, so guard these three entry points.
+#ifndef HW_RT
+
+Hit intersect_main_object(vec3 ro, vec3 rd) {
+    Hit res = no_hit();
+    vec3 center = vec3(0.0);
+    float otype = u[48];
+    if (otype < 0.5) {
+        res = intersect_sphere(ro, rd, center, u[52]);
+    } else if (otype < 1.5) {
+        res = intersect_cube(ro, rd, center, u[53]);
+    } else if (otype < 2.5) {
+        Hit body = intersect_cylinder(ro, rd, center, u[54], u[55]);
+        Hit best = body;
+        Hit d_top = intersect_disk(ro, rd, center + vec3(0.0, u[55] / 2.0, 0.0), vec3(0.0, 1.0, 0.0), u[54]);
+        Hit d_bot = intersect_disk(ro, rd, center + vec3(0.0, -u[55] / 2.0, 0.0), vec3(0.0, -1.0, 0.0), u[54]);
+        if (d_top.valid && ((!best.valid) || d_top.t < best.t)) best = d_top;
+        if (d_bot.valid && ((!best.valid) || d_bot.t < best.t)) best = d_bot;
+        res = best;
+    } else {
+        res = intersect_diamond(ro, rd, center);
+    }
+    return res;
+}
+
+Hit intersect_ground(vec3 ro, vec3 rd) {
+    Hit res = no_hit();
+    vec3 n = vec3(0.0, 1.0, 0.0);
+    vec3 pos = vec3(0.0, -2.0, 0.0);
+    float denom = dot(n, rd);
+    if (abs(denom) >= 0.001) {
+        float t = (dot(pos, n) - dot(ro, n)) / denom;
+        if (t >= 0.001) {
+            vec3 point = ro + rd * t;
+            res.valid = true; res.t = t; res.point = point; res.normal = n;
+            res.isPlane = true; res.isMain = false;
+        }
+    }
+    return res;
+}
+
+Hit intersect_scene(vec3 ro, vec3 rd) {
+    Hit main = intersect_main_object(ro, rd);
+    Hit ground = intersect_ground(ro, rd);
+    Hit res = ground;
+    if (main.valid && (!ground.valid || main.t < ground.t)) res = main;
+    return res;
+}
+
+#endif  // !HW_RT
+
+// ---------------------------------------------------------------------------
+// Hardware ray tracing path (compiled with -DHW_RT): the three entry points
+// above are replaced by a single acceleration-structure query.  Geometry
+// lives in a BLAS/TLAS built on the host; instance 0 = main object (meshes
+// tessellated to match the analytic surface), instance 1 = ground quad.
+// Shading normals are interpolated from per-vertex data (same convention the
+// analytic routines compute), so the image matches the software path.
+// ---------------------------------------------------------------------------
+#ifdef HW_RT
+
+#define MAIN_INSTANCE  0     // instanceCustomIndex of the main object
+#define GROUND_INSTANCE 1    // instanceCustomIndex of the ground quad
+
+// Trace one ray against the TLAS.  Returns the closest hit (or no_hit on
+// miss / sky).  isMain=false isBlane=true for the ground, like intersect_scene.
+Hit hard_trace(vec3 ro, vec3 rd) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT, 0xFF,
+                          ro, 0.001, rd, 1e30);
+    rayQueryProceedEXT(q);
+    if (rayQueryGetIntersectionTypeEXT(q, true) !=
+        gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return no_hit();
+    }
+    float t = rayQueryGetIntersectionTEXT(q, true);
+    if (t < 0.001) return no_hit();
+    vec3 point = ro + rd * t;
+    Hit res = no_hit();
+    res.valid = true;
+    res.t = t;
+    res.point = point;
+
+    int inst = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+    if (inst == GROUND_INSTANCE) {
+        res.normal = vec3(0.0, 1.0, 0.0);
+        res.isPlane = true;
+        res.isMain = false;
+        return res;
+    }
+
+    // Main object: interpolate the shading normal from vertex data.
+    uint prim = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    vec3 n0 = dat[prim * 6 + 1].xyz;
+    vec3 n1 = dat[prim * 6 + 3].xyz;
+    vec3 n2 = dat[prim * 6 + 5].xyz;
+    vec3 nrm = n0 * (1.0 - bary.x - bary.y) + n1 * bary.x + n2 * bary.y;
+    nrm = normalize(nrm);
+    if (dot(nrm, rd) > 0.0) nrm = -nrm;   // two-sided, matches analytic
+    res.normal = nrm;
+    res.isPlane = false;
+    res.isMain = true;
+    return res;
+}
+
+Hit intersect_scene(vec3 ro, vec3 rd) { return hard_trace(ro, rd); }
+
+// Main-object-only query: used by the emissive-"sees body" test and (in the
+// software build) caustics shooting.  Returns the nearest hit on instance 0
+// only; ground hits are treated as a miss.
+Hit hard_trace_main(vec3 ro, vec3 rd) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT, 0xFF,
+                          ro, 0.001, rd, 1e30);
+    rayQueryProceedEXT(q);
+    if (rayQueryGetIntersectionTypeEXT(q, true) !=
+        gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return no_hit();
+    }
+    if (rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) !=
+        MAIN_INSTANCE) {
+        return no_hit();
+    }
+    float t = rayQueryGetIntersectionTEXT(q, true);
+    if (t < 0.001) return no_hit();
+    Hit res = no_hit();
+    res.valid = true;
+    res.t = t;
+    res.point = ro + rd * t;
+    uint prim = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    vec3 n0 = dat[prim * 6 + 1].xyz;
+    vec3 n1 = dat[prim * 6 + 3].xyz;
+    vec3 n2 = dat[prim * 6 + 5].xyz;
+    vec3 nrm = n0 * (1.0 - bary.x - bary.y) + n1 * bary.x + n2 * bary.y;
+    nrm = normalize(nrm);
+    if (dot(nrm, rd) > 0.0) nrm = -nrm;
+    res.normal = nrm;
+    res.isPlane = false;
+    res.isMain = true;
+    return res;
+}
+
+Hit intersect_main_object(vec3 ro, vec3 rd) { return hard_trace_main(ro, rd); }
+
+// Ground-only query (caustics refract -> ground sample in both builds).
+Hit hard_trace_ground(vec3 ro, vec3 rd) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT, 0xFF,
+                          ro, 0.001, rd, 1e30);
+    rayQueryProceedEXT(q);
+    if (rayQueryGetIntersectionTypeEXT(q, true) !=
+        gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return no_hit();
+    }
+    if (rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) !=
+        GROUND_INSTANCE) {
+        return no_hit();
+    }
+    float t = rayQueryGetIntersectionTEXT(q, true);
+    if (t < 0.001) return no_hit();
+    Hit res = no_hit();
+    res.valid = true;
+    res.t = t;
+    res.point = ro + rd * t;
+    res.normal = vec3(0.0, 1.0, 0.0);
+    res.isPlane = true;
+    res.isMain = false;
+    return res;
+}
+
+Hit intersect_ground(vec3 ro, vec3 rd) { return hard_trace_ground(ro, rd); }
+
+#endif  // HW_RT
+
+vec3 reflect_dir(vec3 i, vec3 n) {
+    return i - n * (2.0 * dot(i, n));
+}
+
+vec3 refract_dir(vec3 i, vec3 n, float eta) {
+    vec3 res = vec3(-9999.0);
+    vec3 nn = n;
+    float ee = eta;
+    float cosi = -clamp(dot(i, nn), -1.0, 1.0);
+    if (cosi < 0.0) {
+        nn = -nn;
+        ee = 1.0 / ee;
+        cosi = -clamp(dot(i, nn), -1.0, 1.0);
+    }
+    float eta_i = 1.0;
+    float eta_t = ee;
+    float sini = sqrt(1.0 - cosi * cosi);
+    float sint = eta_i / eta_t * sini;
+    if (sint < 1.0) {
+        float cost = sqrt(1.0 - sint * sint);
+        res = i * (eta_i / eta_t) + nn * (eta_i / eta_t * cosi - cost);
+    }
+    return res;
+}
+
+vec3 mix_color(vec3 c1, vec3 c2, float factor) {
+    return c1 * (1.0 - factor) + c2 * factor;
+}
+
+vec3 get_sky_color(vec3 rd) {
+    float t = 0.5 * (rd.y + 1.0);
+    float r = (1.0 - t) * 30.0 + t * 180.0;
+    float g = (1.0 - t) * 60.0 + t * 200.0;
+    float b = (1.0 - t) * 100.0 + t * 255.0;
+    return vec3(r, g, b);
+}
+
+// Sun-like glow, added only where the ray actually reaches the sky (nothing
+// blocks it).  Adding it on top of traced geometry would paint white halos on
+// objects (e.g. glass balls facing the light) -- exactly what the reference
+// JS implementation avoids.
+vec3 sky_color_with_glow(vec3 rd) {
+    vec3 cam_pos = vec3(u[0], u[1], u[2]);
+    vec3 sky = get_sky_color(rd);
+    if (u[103] <= 0.5) return sky;
+    vec3 glw_dir = normalize(vec3(u[20], u[21], u[22]) - cam_pos);
+    float ca = max(dot(rd, glw_dir), 0.0);
+    float glow = exp(-(1.0 - ca) * 150.0) * u[23];
+    return sky + vec3(u[24], u[25], u[26]) * glow;
+}
+
+vec3 get_ground_color(vec3 point) {
+    vec3 c0 = vec3(u[28], u[29], u[30]);
+    vec3 c1 = vec3(u[32], u[33], u[34]);
+    vec3 c2 = vec3(u[36], u[37], u[38]);
+    vec3 c3 = vec3(u[40], u[41], u[42]);
+    vec3 res = c3;
+    if (point.x >= 0.0) {
+        if (point.z >= 0.0) res = c0;
+        else res = c3;
+    } else {
+        if (point.z >= 0.0) res = c1;
+        else res = c2;
+    }
+    return res;
+}
+
+vec3 get_object_color(Hit hit) {
+    vec3 res = vec3(u[56], u[57], u[58]);
+    if (hit.isPlane) {
+        res = get_ground_color(hit.point);
+    }
+    return res;
+}
+
+// Enhanced caustics: 3 shadow-light jitter samples, propagates through main
+// object towards ground (matches calculate_enhanced_caustics).
+vec3 calculate_enhanced_caustics(vec3 hit_point, uint seed, out uint next_seed) {
+    vec3 total = vec3(0.0);
+    float samples = 0.0;
+    vec3 light_base = vec3(u[20], u[21], u[22]);
+    float caustics_intensity = u[76];
+    uint cur = seed;
+
+    for (int i = 0; i < 3; i++) {
+        vec3 jitter = random_in_unit_sphere(cur, cur) * 0.3;
+        vec3 light_pos = light_base + jitter;
+        vec3 to_obj = -light_pos;
+        vec3 light_dir = normalize(to_obj);
+
+        Hit light_hit = intersect_main_object(light_pos, light_dir);
+        if (!light_hit.valid) continue;
+
+        vec3 refr_dir = refract_dir(light_dir, light_hit.normal, u[65]);
+        if (refr_dir.x < -9000.0) continue;
+
+        vec3 refr_ray_o = light_hit.point + refr_dir * 0.001;
+        Hit ground_hit = intersect_ground(refr_ray_o, refr_dir);
+        if (!ground_hit.valid) continue;
+
+        float distance_to_hit = length(ground_hit.point - hit_point);
+        if (distance_to_hit > 1.0) continue;
+
+        float distance_factor = max(0.0, 1.0 - distance_to_hit);
+        // Focusing power grows with refractive index (lens physics): at the
+        // reference IOR 1.5 the factor is 1.0, diamond IOR 2.4 focuses harder,
+        // IOR 1.0 (no refraction) produces no caustics.
+        float ior_factor = clamp((u[65] - 1.0f) * 2.0f, 0.0f, 2.0f);
+        float intensity = distance_factor * u[77] * caustics_intensity * u[64] * ior_factor;
+
+        // Physical color blend: light color x glass transmission x ground
+        // scatter.  glass transmission = exp(-absorption) keeps the spectrum
+        // that survived the absorption, then the ground tint colors the blob.
+        float t_ab = u[75] > 0.5 ? exp(-u[92]) : 1.0;
+        float g_ab = u[75] > 0.5 ? exp(-u[93]) : 1.0;
+        float b_ab = u[75] > 0.5 ? exp(-u[94]) : 1.0;
+        vec3 transmission = vec3(t_ab, g_ab, b_ab);
+        vec3 light_col = vec3(u[24], u[25], u[26]);
+        vec3 ground_col = get_ground_color(ground_hit.point);
+        total += (light_col / 255.0) * transmission * (ground_col / 255.0) * intensity * 255.0;
+        samples += 1.0;
+    }
+
+    if (samples > 0.0) total = total / samples;
+    next_seed = cur;
+    return total;
+}
+
+// ---------------------------------------------------------------------------
+// Algorithm 4: SDF raymarching "fake ray tracing" (minecraft-shader style).
+// The scene (main object + ground) is modeled as a signed distance field and
+// marched directly, giving one-bounce reflections, soft shadows and ambient
+// occlusion for tens of times less work than full path tracing.
+// ---------------------------------------------------------------------------
+float sdf_ground(vec3 p) { return p.y + 2.0; }
+
+float sdf_main(vec3 p) {
+    float otype = u[48];
+    if (otype < 0.5) return length(p) - 1.0;   // DEBUG: fixed radius instead of u[52]
+    if (otype < 1.5) {
+        vec3 q = abs(p) - vec3(u[53] * 0.5);
+        return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+    }
+    if (otype < 2.5) {
+        vec2 d = abs(vec2(length(p.xz) - u[54], p.y)) - vec2(0.0, u[55] * 0.5);
+        return min(max(d.x, d.y), 0.0) + length(max(d, 0.0));
+    }
+    return length(p) - 1.0;   // diamond approximated by a sphere
+}
+
+float sdf_scene(vec3 p) {
+    return min(sdf_ground(p), sdf_main(p));
+}
+
+vec3 sdf_normal(vec3 p) {
+    float e = 0.001;
+    vec2 h = vec2(e, 0.0);
+    return normalize(vec3(sdf_scene(p + h.xyy) - sdf_scene(p - h.xyy),
+                         sdf_scene(p + h.yxy) - sdf_scene(p - h.yxy),
+                         sdf_scene(p + h.yyx) - sdf_scene(p - h.yyx)));
+}
+
+// March along rd; returns hit distance or -1 for a miss (sky).
+float sdf_march(vec3 ro, vec3 rd, out vec3 p) {
+    float t = 0.01;
+    for (int i = 0; i < 160; i++) {
+        p = ro + rd * t;
+        float d = sdf_scene(p);
+        if (d < 0.0006 * t) return t;
+        t += d;
+        if (t > 60.0) return -1.0;
+    }
+    return -1.0;
+}
+
+// Penumbra approximation: mini-march toward the light with a softness factor.
+float sdf_soft_shadow(vec3 ro, vec3 rd, float k) {
+    float res = 1.0;
+    float t = 0.02;
+    for (int i = 0; i < 32; i++) {
+        vec3 pp = ro + rd * t;
+        float d = sdf_scene(pp);
+        if (d < 0.001) return 0.0;
+        res = min(res, k * d / max(t, 0.01));
+        t += clamp(d, 0.01, 0.3);
+        if (t > 40.0) break;
+    }
+    return clamp(res, 0.0, 1.0);
+}
+
+// Cheap glow of the emissive body seen from p (point-light-ish, no shadow).
+vec3 sdf_emissive(vec3 p, vec3 n) {
+    float emission = u[67];
+    if (emission <= 0.0) return vec3(0.0);
+    vec3 to_body = normalize(vec3(0.0) - p);
+    float gdiff = max(0.7, dot(n, to_body));
+    float gd = length(vec3(0.0) - p);
+    float fall = 1.0 / (1.0 + gd * gd);
+    return (vec3(u[56], u[57], u[58]) / 255.0) * gdiff * (emission * 160.0f) * fall;
+}
+
+// One bounce of reflect/refract color for the cheap mirror pass.
+vec3 sdf_bounce_color(vec3 ro, vec3 rd) {
+    vec3 rp;
+    float rt = sdf_march(ro, rd, rp);
+    if (rt < 0.0) return sky_color_with_glow(rd) / 255.0;
+    bool g = sdf_ground(rp) < sdf_main(rp);
+    return (g ? get_ground_color(rp) / 255.0
+              : vec3(u[56], u[57], u[58]) / 255.0) * 0.38;
+}
+
+vec3 sdf_render(vec3 ro, vec3 rd) {
+    vec3 p;
+    float t = sdf_march(ro, rd, p);
+    if (t < 0.0) return sky_color_with_glow(rd);
+
+    vec3 n = sdf_normal(p);
+    bool is_ground = sdf_ground(p) < sdf_main(p);
+    vec3 obj_color = is_ground ? get_ground_color(p) : vec3(u[56], u[57], u[58]);
+    vec3 albedo = obj_color / 255.0;
+    float emission = u[67];
+
+    if (emission > 0.0 && !is_ground) return albedo * emission;
+
+    vec3 light_pos = vec3(u[20], u[21], u[22]);
+    vec3 light_dir = normalize(light_pos - p);
+    vec3 light_col = vec3(u[24], u[25], u[26]) / 255.0;
+    float li = u[23];
+
+    float diff = max(0.0, dot(n, light_dir));
+    float vis = sdf_soft_shadow(p + n * 0.003, light_dir, 14.0);
+
+    float diffuse = is_ground ? 0.8 : u[60];
+    float spec_k = is_ground ? 0.2 : u[61];
+
+    vec3 color = albedo * 0.055;
+    color += albedo * diff * li * diffuse * light_col * vis;
+    color += sdf_emissive(p, n);
+
+    vec3 view_dir = normalize(ro - p);
+    vec3 refl = reflect(-light_dir, n);
+    float spec = pow(max(0.0, dot(view_dir, refl)), 32.0);
+    color += albedo * spec * li * spec_k * light_col * vis;
+
+    float base_ref = is_ground ? u[44] : u[63];
+    if (base_ref > 0.02) {
+        vec3 rrd = reflect(rd, n);
+        color += sdf_bounce_color(p + rrd * 0.01, rrd) * base_ref * 0.65;
+    }
+
+    return color * 255.0 * 0.9;
+}
+
+// Iterative ray-trace stack.  The stack lives in per-thread local arrays, NOT
+// in global SSBOs: the old implementation backed it with four per-pixel
+// storage buffers whose uncoalesced random access was catastrophically slow on
+// GPUs (especially integrated ones with shared system memory).  The stack was
+// always thread-private, so registers/local memory are a strict win.
+vec3 trace_root(vec3 root_o, vec3 root_d, float max_depth, uint seed) {
+    vec3 so_l[MAXSTACK];
+    vec3 sd_l[MAXSTACK];
+    vec3 sw_l[MAXSTACK];
+    float sdp_l[MAXSTACK];
+    int top = 0;
+
+    so_l[top] = root_o;
+    sd_l[top] = root_d;
+    sw_l[top] = vec3(1.0);
+    sdp_l[top] = max_depth;
+    top = 1;
+
+    vec3 acc = vec3(0.0);
+    uint pend_seed = seed;
+
+    // Russian roulette / energy culling + a hard budget.  Once a path's
+    // weight is below ~1/255 its contribution to the 8-bit pixel is
+    // invisible, so stop tracing it.  The segment counter bounds worst-case
+    // per-pixel work even in pathological views (e.g. a glass object filling
+    // the screen near the light), which used to blow a single frame up to
+    // ~120ms.
+    int segs_left = 80;
+    while (top > 0) {
+        top = top - 1;
+        vec3 o = so_l[top];
+        vec3 d = sd_l[top];
+        vec3 w = sw_l[top];
+        float dp = sdp_l[top];
+
+        if (--segs_left <= 0) break;
+        // Sub-LSB energy: skip this path, keep its (tiny) direct light too.
+        if (max(max(w.x, w.y), w.z) < 0.004f) continue;
+
+        if (dp <= 0.0) {
+            acc += sky_color_with_glow(d) * w;
+            continue;
+        }
+
+        Hit hit = intersect_scene(o, d);
+        if (!hit.valid) {
+            acc += sky_color_with_glow(d) * w;
+            continue;
+        }
+
+        vec3 obj_color = get_object_color(hit);
+        vec3 color = obj_color * 0.1;
+
+        vec3 light_pos = vec3(u[20], u[21], u[22]);
+        vec3 light_dir = normalize(light_pos - hit.point);
+        float light_distance = length(light_pos - hit.point);
+
+        vec3 shadow_ray_o = hit.point + light_dir * 0.001;
+        Hit shadow_hit = intersect_scene(shadow_ray_o, light_dir);
+        bool in_shadow = false;
+        if (shadow_hit.valid && shadow_hit.t < light_distance) in_shadow = true;
+
+        float diffuse = u[60];
+        if (hit.isPlane) diffuse = 0.8;
+        float specular_k = u[61];
+        if (hit.isPlane) specular_k = 0.2;
+        float metalness = u[66];
+        if (hit.isPlane) metalness = 0.0;
+        diffuse = diffuse * (1.0 - metalness);
+
+        vec3 specular_color = obj_color;
+        if (!hit.isPlane && dot(vec3(u[80], u[81], u[82]), vec3(u[80], u[81], u[82])) > 0.0) {
+            specular_color = vec3(u[80], u[81], u[82]);
+        }
+
+        vec3 light_color = vec3(u[24], u[25], u[26]) / 255.0;
+        float light_intensity = u[23];
+
+        float emission = u[67];
+        bool is_emissive_body = (emission > 0.0) && (!hit.isPlane) && (hit.isMain);
+
+        float algo = u[98];  // 0 = path tracing, 1 = flat lambert, 2 = soft shadows, 3 = recursive RT
+
+        // Soft shadows: sample the extended light volume with Monte Carlo so
+        // the shadow gradient (umbra->penumbra) is smooth instead of binary.
+        float soft_shadow = 1.0;
+        if (algo > 1.5f && algo < 2.5f) {
+            soft_shadow = 0.0;
+            const int asm_ = 16;
+            for (int i = 0; i < asm_; i++) {
+                vec3 rnd = random_in_unit_sphere(pend_seed, pend_seed);
+                vec3 sample_pos = light_pos + rnd * 0.8;
+                vec3 sdir = normalize(sample_pos - hit.point);
+                Hit sh = intersect_scene(hit.point + sdir * 0.001, sdir);
+                float dist_s = length(sample_pos - hit.point);
+                if (!sh.valid || sh.t >= dist_s) soft_shadow += 1.0 / float(asm_);
+            }
+        }
+
+// Every light contributes: the external key light AND the emissive body are
+        // summed like a multi-light tracer. Shadowed surfaces still receive a
+        // ambient/indirect fraction of the key light, so a stronger key light
+        // brightens the whole scene instead of only deepening shadows.
+        if (!is_emissive_body) {
+            float diff = max(0.0, dot(hit.normal, light_dir));
+            float vis = 1.0;
+            if (algo > 1.5f && algo < 2.5f) vis = soft_shadow;
+            else vis = in_shadow ? 0.15f : 1.0f;
+            color += obj_color * diff * light_intensity * diffuse * light_color * vis;
+
+            vec3 view_dir = normalize(vec3(u[0], u[1], u[2]) - hit.point);
+            vec3 reflect_vec = reflect_dir(-light_dir, hit.normal);
+            float spec = pow(max(0.0, dot(view_dir, reflect_vec)), 32.0);
+            color += specular_color * spec * light_intensity * specular_k * light_color * vis;
+        }
+
+        if (emission > 0.0) {
+            if (hit.isMain) {
+                // Emissive body: uniform glow, no shadows, hue from object color.
+                color = obj_color * emission;
+            } else {
+                // The emissive body acts as a colored point light for every
+                // other surface, mirroring the main light formula:
+                //   albedo * NdotL * intensity * diffuse * light_color * falloff
+                vec3 to_body = normalize(vec3(0.0) - hit.point);
+                float body_dist = length(vec3(0.0) - hit.point);
+                Hit bh = intersect_main_object(hit.point + to_body * 0.001, to_body);
+                bool sees_body = bh.valid && bh.t < body_dist - 0.05;
+                if (sees_body) {
+                    float gdiff = max(0.7, dot(hit.normal, to_body));
+                    vec3 glow = vec3(u[56], u[57], u[58]) / 255.0;  // emissive tint
+                    float glow_intensity = emission * 160.0f;
+                    color += glow * gdiff * glow_intensity * diffuse;
+                }
+            }
+        }
+
+        if (algo < 0.5f && hit.isPlane) {
+            vec3 cr = calculate_enhanced_caustics(hit.point, pend_seed, pend_seed);
+            color += cr;
+        }
+
+        float base_reflectivity = u[63];
+        if (hit.isPlane) base_reflectivity = u[44];
+        base_reflectivity = mix(base_reflectivity, 1.0, metalness);
+        float fresnel_reflectance = base_reflectivity;
+        if ((!hit.isPlane) && u[72] > 0.5) {
+            float cos_theta = abs(dot(d, hit.normal));
+            fresnel_reflectance = fresnel_reflectance + (1.0 - fresnel_reflectance) * pow(1.0 - cos_theta, 5.0);
+        }
+
+        float transparency = u[64];
+        if (hit.isPlane) transparency = 0.0;
+        float refraction_factor = (1.0 - fresnel_reflectance) * transparency;
+        float base_factor = (1.0 - fresnel_reflectance) * (1.0 - refraction_factor);
+        float refl_factor = fresnel_reflectance * (1.0 - refraction_factor);
+        float refr_factor = refraction_factor;
+
+        // Absorption tints the whole mixed beam at a glass hit (matches the
+        // CPU reference pathTraceRay: color *= exp(-ab*1.0) after the base +
+        // reflection + refraction blend).  In the stack model this means the
+        // same factor goes into the base, reflection and refraction weights.
+        vec3 color_ab = vec3(1.0);
+        if (algo < 0.5f && u[75] > 0.5 && !hit.isPlane) {
+            vec3 ab = vec3(u[92], u[93], u[94]);
+            color_ab = vec3(exp(-ab.x), exp(-ab.y), exp(-ab.z));
+        }
+
+        acc += color * w * base_factor * color_ab;
+
+        // Flat lambert / soft-shadow modes stay single-bounce for opaque surfaces,
+        // but still recurse for reflective/refractive (glass) surfaces so
+        // transparency and reflections work in every algorithm.
+        if (algo > 0.5f && algo < 3.5f) {
+            bool needs_bounce = base_reflectivity > 0.0 || transparency > 0.0;
+            if (!needs_bounce) continue;
+        }
+
+        if (base_reflectivity > 0.0 && dp > 1.0) {
+            float roughness = u[62];
+            if (hit.isPlane) roughness = 0.3;
+            vec3 rnd = random_in_unit_sphere(pend_seed, pend_seed);
+            vec3 reflection_dir = reflect_dir(d, hit.normal);
+            if (roughness > 0.0) {
+                reflection_dir = normalize(reflection_dir + rnd * roughness);
+            }
+
+            vec3 reflect_weight = w * refl_factor * color_ab;
+            if (u[73] > 0.5 && !hit.isPlane) {
+                reflect_weight = reflect_weight * (vec3(u[84], u[85], u[86]) / 255.0);
+            } else if (!hit.isPlane) {
+                // Raising reflectivity should not wash the body out to white:
+                // the reflection inherits the object color (colored reflection
+                // for metal, tinted glass/gem, and plain materials alike).
+                reflect_weight = reflect_weight * (obj_color / 255.0);
+            }
+
+            if (top < MAXSTACK) {
+                so_l[top] = hit.point + reflection_dir * 0.001;
+                sd_l[top] = reflection_dir;
+                sw_l[top] = reflect_weight;
+                sdp_l[top] = dp - 1.0;
+                top = top + 1;
+            }
+        }
+
+        if (transparency > 0.0 && dp > 1.0) {
+            vec3 refr_dir = refract_dir(d, hit.normal, u[65]);
+            if (refr_dir.x > -9000.0) {
+                vec3 refr_weight = w * refr_factor * color_ab;
+
+                if (top < MAXSTACK) {
+                    so_l[top] = hit.point + refr_dir * 0.001;
+                    sd_l[top] = refr_dir;
+                    sw_l[top] = refr_weight;
+                    sdp_l[top] = dp - 1.0;
+                    top = top + 1;
+                }
+            }
+        }
+    }
+
+    return acc;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u[100]);
+    int H = int(u[101]);
+    if (px.x >= W || px.y >= H) return;
+
+    float tan_half = u[16];
+    float aspect = u[17];
+    vec3 cam_pos = vec3(u[0], u[1], u[2]);
+    vec3 cam_fwd = normalize(vec3(u[4], u[5], u[6]));
+    vec3 cam_right = normalize(vec3(u[8], u[9], u[10]));
+    vec3 cam_up = normalize(vec3(u[12], u[13], u[14]));
+
+    int samples = int(u[97]);
+    float max_depth = u[96];
+    float exposure = u[99];
+    float xf = float(px.x);
+    float yf = float(px.y);
+
+    float r = 0.0, g = 0.0, b = 0.0;
+    for (int s = 0; s < samples; s++) {
+        uint seed = uint(u[102]) + ((uint(px.x) * 73856093u) ^ (uint(px.y) * 19349663u) ^ (uint(s) * 83492791u) ^ 0x9E3779B9u);
+        float rr;
+        seed = next_rand(seed, rr);
+
+        float r0;
+        seed = next_rand(seed, r0);
+        float uu = (xf + r0) / float(W);
+        float r1;
+        seed = next_rand(seed, r1);
+        float v = (yf + r1) / float(H);
+
+        float pxx = (2.0 * uu - 1.0) * tan_half * aspect;
+        float pyy = (1.0 - 2.0 * v) * tan_half;
+
+        vec3 d = normalize(cam_fwd + cam_right * pxx + cam_up * pyy);
+        vec3 col;
+        if (u[98] > 3.5) {
+            col = sdf_render(cam_pos, d);   // SDF fake ray tracing
+        } else {
+            col = trace_root(cam_pos, d, max_depth, seed);
+        }
+        r += col.x; g += col.y; b += col.z;
+    }
+
+    r = r / float(samples);
+    g = g / float(samples);
+    b = b / float(samples);
+
+    r = clamp(r * exposure, 0.0, 255.0);
+    g = clamp(g * exposure, 0.0, 255.0);
+    b = clamp(b * exposure, 0.0, 255.0);
+
+    imageStore(rtImage, px, vec4(r / 255.0, g / 255.0, b / 255.0, 1.0));
+}

@@ -1,0 +1,21 @@
+# Build output
+build/
+*.o
+*.exe
+*.dll
+*.a
+
+# Test / debug logs
+*.log
+*.csv
+*.txt
+rt_shot_*.bmp
+vulkan_error.log
+
+# ImGui local state
+imgui.ini
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store*.recovered

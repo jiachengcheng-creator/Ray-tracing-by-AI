@@ -1,0 +1,3 @@
+// Windows resource script for rt_gui.  Compiled by windres and linked into the
+// standalone exe so it shows the app icon in Explorer / the taskbar.
+1 ICON "assets/rt_gui.ico"
